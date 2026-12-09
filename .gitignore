@@ -1,0 +1,14 @@
+node_modules/
+auth/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+secrets.dat
+secrets.dat.tmp
+.vault.key
+logs/
+tests/
