@@ -174,6 +174,77 @@ const ALLOWED_TOOL_NAMES = new Set(
   TOOLS_OPENAI_SPEC.map((t) => t.function.name)
 );
 
+/**
+ * Tools opt-in de Reserva de Mesas — mantidas fora do `TOOLS_OPENAI_SPEC` congelado
+ * (8 tools §4) e habilitadas apenas quando a loja ativa reservas no fluxo guiado.
+ */
+const RESERVATION_TOOLS_OPENAI_SPEC = [
+  {
+    type: 'function',
+    function: {
+      name: 'consultarDisponibilidadeReserva',
+      description:
+        'Verifica se há vagas/mesas disponíveis para reserva na data, horário e quantidade de pessoas informados.',
+      parameters: {
+        type: 'object',
+        required: ['date', 'time', 'partySize'],
+        properties: {
+          date: {
+            type: 'string',
+            description: 'Data da reserva no formato AAAA-MM-DD ou DD/MM/AAAA.',
+          },
+          time: {
+            type: 'string',
+            description: 'Horário da reserva no formato HH:MM (ex.: 19:30).',
+          },
+          partySize: {
+            type: 'integer',
+            description: 'Quantidade de pessoas na mesa.',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'criarReserva',
+      description:
+        'Grava e confirma a reserva de mesa na loja após o cliente responder confirmando "Posso confirmar sua reserva?".',
+      parameters: {
+        type: 'object',
+        required: ['customerName', 'date', 'time', 'partySize'],
+        properties: {
+          customerName: {
+            type: 'string',
+            description: 'Nome do cliente responsável pela reserva.',
+          },
+          date: {
+            type: 'string',
+            description: 'Data da reserva no formato AAAA-MM-DD ou DD/MM/AAAA.',
+          },
+          time: {
+            type: 'string',
+            description: 'Horário da reserva no formato HH:MM (ex.: 20:00).',
+          },
+          partySize: {
+            type: 'integer',
+            description: 'Quantidade de pessoas.',
+          },
+          notes: {
+            type: 'string',
+            description: 'Observações opcionais (ex.: aniversário, área externa, cadeirão).',
+          },
+        },
+      },
+    },
+  },
+];
+
+const RESERVATION_TOOL_NAMES = new Set(
+  RESERVATION_TOOLS_OPENAI_SPEC.map((t) => t.function.name)
+);
+
 function normalizeNeighborhood(str) {
   return String(str || '')
     .normalize('NFD')
@@ -237,7 +308,7 @@ function hasExplicitOrderConfirmation(sessionStore, sessionId) {
   const askedToConfirm = messages.some(
     (m) =>
       m?.role === 'assistant' &&
-      /posso confirmar|confirmar (?:o )?seu pedido|confirma (?:o )?(?:seu )?pedido|pode fechar (?:o )?pedido/i.test(
+      /posso confirmar|confirmar (?:o )?seu pedido|confirmar (?:a )?sua reserva|confirma (?:o )?(?:seu )?pedido|confirma (?:a )?(?:sua )?reserva|pode fechar (?:o )?pedido/i.test(
         String(m.content || '')
       )
   );
@@ -269,8 +340,13 @@ async function executeAgentTool({
   onSecurityEvent = null,
   requireExplicitConfirmation = false,
   autoHandoffOnOrder = false,
+  allowReservationTools = false,
 }) {
-  if (!ALLOWED_TOOL_NAMES.has(toolName)) {
+  const isAllowed =
+    ALLOWED_TOOL_NAMES.has(toolName) ||
+    (allowReservationTools && RESERVATION_TOOL_NAMES.has(toolName));
+
+  if (!isAllowed) {
     if (typeof onSecurityEvent === 'function') {
       await onSecurityEvent({
         eventType: 'AI_TOOL_CALL_INVALID',
@@ -704,6 +780,104 @@ async function executeAgentTool({
         break;
       }
 
+      case 'consultarDisponibilidadeReserva': {
+        const availability = await gestBackClient.checkReservationAvailability(
+          storeId,
+          {
+            date: args.date,
+            time: args.time,
+            partySize: args.partySize,
+          },
+          { storeToken }
+        );
+        result = {
+          ok: true,
+          ...availability,
+        };
+        break;
+      }
+
+      case 'criarReserva': {
+        const customerName = String(
+          args.customerName || session.customer_name || ''
+        ).trim();
+        const date = String(args.date || '').trim();
+        const time = String(args.time || '').trim();
+        const partySize = Number.parseInt(String(args.partySize ?? ''), 10);
+        const notes = args.notes ? String(args.notes).trim() : null;
+
+        if (!customerName || !date || !time || !Number.isFinite(partySize) || partySize <= 0) {
+          result = {
+            ok: false,
+            error: 'MISSING_RESERVATION_FIELDS',
+            message:
+              'Para criar a reserva, informe nome do cliente, data, horário e quantidade de pessoas.',
+          };
+          break;
+        }
+
+        if (
+          requireExplicitConfirmation &&
+          !hasExplicitOrderConfirmation(sessionStore, session.id)
+        ) {
+          result = {
+            ok: false,
+            error: 'CONFIRMATION_REQUIRED',
+            message:
+              'Antes de chamar `criarReserva`, mostre o resumo da reserva (nome, data, horário, quantidade de pessoas e observação) e pergunte exatamente: "Posso confirmar sua reserva?". Aguarde o cliente confirmar.',
+          };
+          break;
+        }
+
+        if (session.isSandbox) {
+          result = {
+            ok: true,
+            simulated: true,
+            reservationId: 800000 + Number(session.id),
+            status: 'CONFIRMADA',
+            customerName,
+            date,
+            time,
+            partySize,
+            notes,
+          };
+          break;
+        }
+
+        const created = await gestBackClient.createWhatsappReservation(
+          storeId,
+          {
+            channelReservationId: `wpp-res:${storeId}:${session.phone}:${session.id}:${date}:${time}`,
+            customerName,
+            customerPhone: session.phone,
+            partySize,
+            date,
+            time,
+            notes,
+          },
+          { storeToken }
+        );
+
+        if (autoHandoffOnOrder && typeof sessionStore.setHandoff === 'function') {
+          sessionStore.setHandoff(session.id, true);
+          session.handoffActive = true;
+        }
+
+        result = {
+          ok: true,
+          reservationId: Number(created.reservationId || created.id),
+          status: created.status || 'CONFIRMADA',
+          customerName: created.customerName || customerName,
+          date: created.date || date,
+          time: created.time || time,
+          partySize: Number(created.partySize || partySize),
+          notes: created.notes || notes,
+          handoffActivated: Boolean(autoHandoffOnOrder),
+          duplicate: Boolean(created.duplicate),
+        };
+        break;
+      }
+
       default:
         result = { ok: false, error: 'UNHANDLED_TOOL' };
     }
@@ -732,7 +906,9 @@ async function executeAgentTool({
 
 module.exports = {
   TOOLS_OPENAI_SPEC,
+  RESERVATION_TOOLS_OPENAI_SPEC,
   ALLOWED_TOOL_NAMES,
   executeAgentTool,
   summarizeCart,
+  hasExplicitOrderConfirmation,
 };

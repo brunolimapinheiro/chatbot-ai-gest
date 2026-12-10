@@ -8,19 +8,27 @@ const {
 const { sanitizeAssistantOutput } = require('./safety');
 const {
   STRICT_MENU_RETRY_TEXT,
+  STRICT_MENU_RETRY_WITH_RESERVATIONS_TEXT,
   isHumanHandoffRequest,
   isSimpleGreeting,
   parseMenuSelection,
   getStrictGuidedStage,
   buildWelcomeMessage,
   formatCatalogMenuReply,
+  formatReservationPromptReply,
   formatPaymentMenuReply,
   formatHoursAndDeliveryReply,
   matchKeywordRule,
   checkBusinessHours,
 } = require('./keywordMatcher');
-const { buildSystemPrompt } = require('./prompts');
-const { TOOLS_OPENAI_SPEC, executeAgentTool } = require('./tools');
+const { buildSystemPrompt, formatMoneyBr } = require('./prompts');
+const {
+  TOOLS_OPENAI_SPEC,
+  RESERVATION_TOOLS_OPENAI_SPEC,
+  executeAgentTool,
+  summarizeCart,
+  hasExplicitOrderConfirmation,
+} = require('./tools');
 const { DEFAULT_FALLBACK_REPLY } = require('./variable-configuration');
 
 
@@ -419,7 +427,12 @@ class ChatbotOrchestrator {
           }
         }
 
-        const choice = parseMenuSelection(text);
+        const reservationsEnabled = Boolean(
+          storeConfig?.reservationsConfig?.enabled
+        );
+        const choice = parseMenuSelection(text, {
+          maxOption: reservationsEnabled ? 6 : 5,
+        });
         const storeName = storeConfig.storeName || 'nossa loja';
 
         if (choice === '1') {
@@ -480,7 +493,30 @@ class ChatbotOrchestrator {
           };
         }
 
-        if (choice === '3') {
+        if (reservationsEnabled && choice === '3') {
+          const reservationPrompt = formatReservationPromptReply(storeConfig);
+          this.sessionStore.appendMessage(session.id, 'user', text, null, now);
+          this.sessionStore.appendMessage(
+            session.id,
+            'assistant',
+            reservationPrompt,
+            'menu_reservation_prompt',
+            now
+          );
+          return {
+            reply: reservationPrompt,
+            providerUsed: 'menu_reservation_prompt',
+            fallbackTriggered: false,
+            draftCart: this.sessionStore.getDraftCart(session.id),
+            toolCalls: [],
+          };
+        }
+
+        const paymentOption = reservationsEnabled ? '4' : '3';
+        const hoursOption = reservationsEnabled ? '5' : '4';
+        const handoffOption = reservationsEnabled ? '6' : '5';
+
+        if (choice === paymentOption) {
           const paymentReply = formatPaymentMenuReply(storeConfig);
           this.sessionStore.appendMessage(session.id, 'user', text, null, now);
           this.sessionStore.appendMessage(
@@ -499,7 +535,7 @@ class ChatbotOrchestrator {
           };
         }
 
-        if (choice === '4') {
+        if (choice === hoursOption) {
           let fees = [];
           if (typeof this.gestBackClient.getDeliveryFees === 'function') {
             try {
@@ -527,7 +563,7 @@ class ChatbotOrchestrator {
           };
         }
 
-        if (choice === '5') {
+        if (choice === handoffOption) {
           this.sessionStore.setHandoff(session.id, true, now);
           const handoffMsg =
             storeConfig.handoffMessage ||
@@ -549,17 +585,20 @@ class ChatbotOrchestrator {
           };
         }
 
-        // Modo estrito: se não escolheu 1..5 na Etapa 2, orienta escolher de 1 a 5 sem gastar IA (0 tokens)!
+        // Modo estrito: se não escolheu uma opção válida na Etapa 2, orienta sem gastar IA (0 tokens)!
+        const retryText = reservationsEnabled
+          ? STRICT_MENU_RETRY_WITH_RESERVATIONS_TEXT
+          : STRICT_MENU_RETRY_TEXT;
         this.sessionStore.appendMessage(session.id, 'user', text, null, now);
         this.sessionStore.appendMessage(
           session.id,
           'assistant',
-          STRICT_MENU_RETRY_TEXT,
+          retryText,
           'menu_retry',
           now
         );
         return {
-          reply: STRICT_MENU_RETRY_TEXT,
+          reply: retryText,
           providerUsed: 'menu_retry',
           fallbackTriggered: false,
           draftCart: this.sessionStore.getDraftCart(session.id),
@@ -633,6 +672,16 @@ class ChatbotOrchestrator {
 
     const pendingToolEvents = [];
 
+    const reservationsEnabledForTurn =
+      this.strictGuidedFlow && Boolean(storeConfig?.reservationsConfig?.enabled);
+    const activeToolsSpec = reservationsEnabledForTurn
+      ? [...TOOLS_OPENAI_SPEC, ...RESERVATION_TOOLS_OPENAI_SPEC]
+      : TOOLS_OPENAI_SPEC;
+    const autoHandoffOnConfirm =
+      storeConfig?.automationPrefs?.autoHandoffOnConfirm !== undefined
+        ? Boolean(storeConfig.automationPrefs.autoHandoffOnConfirm)
+        : true;
+
     const llmOutcome = await this.llmRouter.runAgentTurn({
       buildBaseMessages: () => {
         const currentCart = this.sessionStore.getDraftCart(session.id);
@@ -649,7 +698,7 @@ class ChatbotOrchestrator {
           }));
         return [{ role: 'system', content: systemPrompt }, ...history];
       },
-      toolsSpec: TOOLS_OPENAI_SPEC,
+      toolsSpec: activeToolsSpec,
       onProviderRetryReset: () => {
         // Se o Provedor 1 falhou no meio do turno antes de confirmar pedido,
         // restaura o rascunho do carrinho para o Provedor 2 não duplicar itens.
@@ -669,7 +718,8 @@ class ChatbotOrchestrator {
           gestBackClient: this.gestBackClient,
           storeToken,
           requireExplicitConfirmation: this.strictGuidedFlow,
-          autoHandoffOnOrder: this.strictGuidedFlow,
+          autoHandoffOnOrder: this.strictGuidedFlow && autoHandoffOnConfirm,
+          allowReservationTools: reservationsEnabledForTurn,
           onSecurityEvent: async (ev) => {
             pendingToolEvents.push(ev);
           },
@@ -691,8 +741,21 @@ class ChatbotOrchestrator {
       }
     }
 
-    // Se todos os provedores da cascata falharam -> fallback humano amigável (IA-18)
+    // Se todos os provedores da cascata falharam -> tenta garantia determinística de confirmação
+    // antes de cair para fallback humano (nunca deixa o cliente sem confirmação do pedido!)
     if (!llmOutcome.ok || !llmOutcome.reply) {
+      const recovery = await this._tryDeterministicOrderConfirmationRecovery({
+        storeId,
+        session,
+        storeConfig,
+        storeToken,
+        autoHandoffOnOrder: this.strictGuidedFlow && autoHandoffOnConfirm,
+        now,
+      });
+      if (recovery) {
+        return recovery;
+      }
+
       if (!isSandbox) {
         this.sessionStore.setHandoff(session.id, true, now);
       }
@@ -746,6 +809,143 @@ class ChatbotOrchestrator {
       fallbackTriggered: Boolean(llmOutcome.fallbackTriggered),
       draftCart: this.sessionStore.getDraftCart(session.id),
       toolCalls: llmOutcome.toolCallsExecuted,
+    };
+  }
+
+  /**
+   * Garantia determinística de confirmação de pedido:
+   * - Se o pedido já foi criado na fila mas a IA falhou na resposta final, devolve a confirmação garantida;
+   * - Se o cliente acabou de confirmar ("Sim") no modo guiado e o OpenRouter falhou:
+   *   - faltando endereço ou pagamento -> pede o campo faltante SEM travar o cliente em handoff;
+   *   - tudo preenchido -> cria o pedido direto no gest-back e devolve a confirmação garantida
+   *     (independente de a impressora física no PDV estar ligada ou desligada).
+   */
+  async _tryDeterministicOrderConfirmationRecovery({
+    storeId,
+    session,
+    storeConfig,
+    storeToken,
+    autoHandoffOnOrder,
+    now,
+  }) {
+    const cart = this.sessionStore.getDraftCart(session.id);
+    if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) {
+      return null;
+    }
+
+    const buildConfirmedReply = (orderId, activeCart) => {
+      const summary = summarizeCart(activeCart);
+      const itemLines = activeCart.items.map(
+        (it) =>
+          `• ${it.quantity}x ${it.productName} — ${formatMoneyBr(
+            Number(it.unitPrice || 0) * Number(it.quantity || 1)
+          )}`
+      );
+      const feeLine =
+        summary.deliveryFee > 0
+          ? `🚚 *Taxa de entrega${activeCart.neighborhood ? ` (${activeCart.neighborhood})` : ''}:* ${formatMoneyBr(summary.deliveryFee)}`
+          : null;
+      const lines = [
+        `✅ *Pedido #${orderId} confirmado — ${storeConfig?.storeName || 'Nossa Loja'}!*`,
+        '',
+        ...itemLines,
+        ...(feeLine ? [feeLine] : []),
+        `💰 *Total:* ${formatMoneyBr(summary.totalAmount)}`,
+        `💳 *Pagamento:* ${activeCart.paymentMethod || 'A combinar'} _(pendente)_`,
+        `📍 *Entrega:* ${activeCart.deliveryAddress || 'Informado no pedido'}`,
+        '',
+        'O atendimento automático foi encerrado para este pedido e um atendente humano já vai chamar aqui para confirmar o pagamento. 😊',
+      ];
+      return lines.join('\n');
+    };
+
+    // Caso 1: criarPedido já gravou na fila antes de o provedor falhar na prosa final
+    if (cart.submittedOrderId) {
+      const reply = buildConfirmedReply(cart.submittedOrderId, cart);
+      this.sessionStore.appendMessage(
+        session.id,
+        'assistant',
+        reply,
+        'deterministic_confirm',
+        now
+      );
+      return {
+        reply,
+        providerUsed: 'deterministic_confirm',
+        fallbackTriggered: false,
+        draftCart: cart,
+        toolCalls: [],
+      };
+    }
+
+    if (
+      !this.strictGuidedFlow ||
+      !hasExplicitOrderConfirmation(this.sessionStore, session.id)
+    ) {
+      return null;
+    }
+
+    // Caso 2: faltou endereço ou pagamento -> pede o dado sem ativar handoff!
+    const missing = [];
+    if (!cart.deliveryAddress) missing.push('o *endereço completo de entrega* (rua, número e bairro)');
+    if (!cart.paymentMethod) missing.push('a *forma de pagamento* (PIX, Dinheiro ou Cartão)');
+    if (missing.length > 0) {
+      const askMsg = `Quase lá! Antes de confirmar seu pedido, me informe ${missing.join(' e ')}, por favor. 😊`;
+      this.sessionStore.appendMessage(
+        session.id,
+        'assistant',
+        askMsg,
+        'missing_order_field',
+        now
+      );
+      return {
+        reply: askMsg,
+        providerUsed: 'missing_order_field',
+        fallbackTriggered: false,
+        draftCart: cart,
+        toolCalls: [],
+      };
+    }
+
+    // Caso 3: carrinho + endereço + pagamento completos + cliente confirmou -> cria o pedido direto!
+    const created = await executeAgentTool({
+      toolName: 'criarPedido',
+      args: {
+        customerName: cart.customerName || session.customer_name || undefined,
+        deliveryAddress: cart.deliveryAddress,
+        neighborhood: cart.neighborhood || undefined,
+        paymentMethod: cart.paymentMethod,
+        notes: cart.notes || undefined,
+      },
+      providerName: 'deterministic_confirm',
+      storeId,
+      session,
+      sessionStore: this.sessionStore,
+      gestBackClient: this.gestBackClient,
+      storeToken,
+      requireExplicitConfirmation: true,
+      autoHandoffOnOrder,
+    });
+
+    if (!created?.ok || !created.orderId) {
+      return null;
+    }
+
+    const updatedCart = this.sessionStore.getDraftCart(session.id);
+    const reply = buildConfirmedReply(created.orderId, updatedCart);
+    this.sessionStore.appendMessage(
+      session.id,
+      'assistant',
+      reply,
+      'deterministic_confirm',
+      now
+    );
+    return {
+      reply,
+      providerUsed: 'deterministic_confirm',
+      fallbackTriggered: false,
+      draftCart: updatedCart,
+      toolCalls: ['criarPedido'],
     };
   }
 }

@@ -385,6 +385,61 @@ class GestBackClient {
   }
 
   /**
+   * Consulta disponibilidade de mesa para reserva na data/horário/pessoas informados.
+   */
+  async checkReservationAvailability(
+    storeId,
+    { date, time, partySize = 2 },
+    { storeToken = null } = {}
+  ) {
+    return this.request(
+      storeId,
+      'GET',
+      '/api/chatbot/reservations/availability',
+      {
+        storeToken,
+        query: {
+          date: date ? String(date) : null,
+          time: time ? String(time) : null,
+          partySize: partySize != null ? String(partySize) : '2',
+        },
+      }
+    );
+  }
+
+  /**
+   * Cria reserva confirmada de mesa no gest-back (`POST /api/chatbot/reservations`).
+   */
+  async createWhatsappReservation(
+    storeId,
+    {
+      channelReservationId,
+      customerName,
+      customerPhone,
+      partySize,
+      date,
+      time,
+      notes,
+    },
+    { storeToken = null } = {}
+  ) {
+    return this.request(storeId, 'POST', '/api/chatbot/reservations', {
+      storeToken,
+      body: {
+        channelReservationId: channelReservationId
+          ? String(channelReservationId)
+          : null,
+        customerName: customerName ? String(customerName) : null,
+        customerPhone: customerPhone ? String(customerPhone) : null,
+        partySize: Number(partySize),
+        date: String(date),
+        time: String(time),
+        notes: notes ? String(notes) : null,
+      },
+    });
+  }
+
+  /**
    * Registra evento soft `AI_*` no gest-back sem nunca interromper o atendimento se falhar.
    */
   async recordSecurityEvent(

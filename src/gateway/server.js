@@ -207,6 +207,24 @@ function createGatewayApp(deps) {
     return res.status(200).json({ invalidated: true, storeId });
   });
 
+  // Reset geral das sessões abertas da loja (acionado ao desligar a IA no painel)
+  app.post('/internal/sessions/reset/:storeId', (req, res) => {
+    const storeId = Number.parseInt(req.params.storeId, 10);
+    if (!Number.isFinite(storeId) || storeId <= 0) {
+      return res
+        .status(400)
+        .json({ error: 'VALIDATION', message: 'storeId inválido.' });
+    }
+    let closedCount = 0;
+    if (typeof deps.sessionStore?.resetAllStoreSessions === 'function') {
+      closedCount = deps.sessionStore.resetAllStoreSessions(storeId);
+    }
+    if (typeof deps.gestBackClient?.invalidateStoreCache === 'function') {
+      deps.gestBackClient.invalidateStoreCache(storeId);
+    }
+    return res.status(200).json({ reset: true, storeId, closedCount });
+  });
+
   // Expurgo imediato do endereço do cliente após impressão física do pedido
   app.post('/internal/order-purge-address', (req, res) => {
     const { storeId, orderId = null, customerPhone = null } = req.body || {};

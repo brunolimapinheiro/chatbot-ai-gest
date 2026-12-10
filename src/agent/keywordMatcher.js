@@ -25,6 +25,7 @@ const MENU_OPEN_PROVIDERS = new Set(['greeting', 'menu_retry']);
 const STAGE2_COMPLETED_PROVIDERS = new Set([
   'menu_catalog',
   'menu_order_prompt',
+  'menu_reservation_prompt',
   'menu_payment',
   'menu_hours',
   'handoff',
@@ -44,9 +45,24 @@ const GUIDED_MENU_TEXT = [
   '5️⃣ Falar com atendente',
 ].join('\n');
 
+const GUIDED_MENU_WITH_RESERVATIONS_TEXT = [
+  'Escolha uma opção digitando o número de *1 a 6*:',
+  '1️⃣ Ver cardápio e promoções',
+  '2️⃣ Fazer um pedido',
+  '3️⃣ Reservar uma mesa',
+  '4️⃣ Formas de pagamento',
+  '5️⃣ Horário e taxas de entrega',
+  '6️⃣ Falar com atendente',
+].join('\n');
+
 const STRICT_MENU_RETRY_TEXT = [
   'Por favor, digite apenas o número de *1 a 5* para escolher uma opção 😊',
   '_(1: Cardápio · 2: Fazer pedido · 3: Pagamento · 4: Horário/Entrega · 5: Atendente)_',
+].join('\n');
+
+const STRICT_MENU_RETRY_WITH_RESERVATIONS_TEXT = [
+  'Por favor, digite apenas o número de *1 a 6* para escolher uma opção 😊',
+  '_(1: Cardápio · 2: Fazer pedido · 3: Reservar mesa · 4: Pagamento · 5: Horário/Entrega · 6: Atendente)_',
 ].join('\n');
 
 const DAY_LABELS_PT = {
@@ -90,7 +106,7 @@ function isMenuCommand(text) {
  * Reconhece escolha numérica isolada de 1 a 5 (ex.: "1", "2.", "3)", "1️⃣", "opção 4").
  * Nunca captura quantidades em frases livres como "quero 2 cocas".
  */
-function parseMenuSelection(text) {
+function parseMenuSelection(text, { maxOption = 5 } = {}) {
   const raw = String(text || '').trim();
   if (!raw || raw.length > 20) return null;
   const cleaned = normalizeForMatch(raw)
@@ -98,7 +114,9 @@ function parseMenuSelection(text) {
     .replace(/^(?:opcao|numero|num|n)\s*/i, '')
     .replace(/[.)\-:!?]+$/g, '')
     .trim();
-  if (/^[1-5]$/.test(cleaned)) {
+  const limit = maxOption >= 6 ? 6 : 5;
+  const rx = limit === 6 ? /^[1-6]$/ : /^[1-5]$/;
+  if (rx.test(cleaned)) {
     return cleaned;
   }
   return null;
@@ -182,7 +200,34 @@ function buildWelcomeMessage(storeConfig = {}, { includeMenu = true } = {}) {
   if (/(?:^|\n)\s*1(?:️⃣|[.)\-])/u.test(base)) {
     return base;
   }
-  return `${base}\n\n${GUIDED_MENU_TEXT}`;
+  const reservationsEnabled = Boolean(storeConfig?.reservationsConfig?.enabled);
+  const menuText = reservationsEnabled
+    ? GUIDED_MENU_WITH_RESERVATIONS_TEXT
+    : GUIDED_MENU_TEXT;
+  return `${base}\n\n${menuText}`;
+}
+
+/**
+ * Resposta padrão da opção de Reserva de Mesa (Etapa 2 — 0 tokens).
+ */
+function formatReservationPromptReply(storeConfig = {}) {
+  const storeName = storeConfig?.storeName || 'nossa loja';
+  const maxParty = Number(storeConfig?.reservationsConfig?.maxPartySize || 0);
+  const groupHint =
+    maxParty > 0
+      ? `\n_(Reservas automáticas para até ${maxParty} pessoas; grupos maiores conecto direto com um atendente!)_`
+      : '';
+  return [
+    `🍽️ *Reserva de Mesa — ${storeName}*`,
+    'Com prazer! Para organizar sua mesa, me informe por favor:',
+    '• *Seu nome*',
+    '• *Data* (ex.: hoje, amanhã ou DD/MM)',
+    '• *Horário* (ex.: 19:30)',
+    '• *Quantidade de pessoas* (e alguma observação, se quiser)',
+    groupHint,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 function formatMoneyBr(value) {
@@ -418,7 +463,9 @@ function checkBusinessHours(businessHours, now = new Date()) {
 
 module.exports = {
   GUIDED_MENU_TEXT,
+  GUIDED_MENU_WITH_RESERVATIONS_TEXT,
   STRICT_MENU_RETRY_TEXT,
+  STRICT_MENU_RETRY_WITH_RESERVATIONS_TEXT,
   STAGE2_COMPLETED_PROVIDERS,
   normalizeForMatch,
   isHumanHandoffRequest,
@@ -430,6 +477,7 @@ module.exports = {
   renderStoreTemplate,
   buildWelcomeMessage,
   formatCatalogMenuReply,
+  formatReservationPromptReply,
   formatPaymentMenuReply,
   formatHoursAndDeliveryReply,
   matchKeywordRule,

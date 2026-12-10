@@ -31,6 +31,11 @@ class SessionStore {
         SET closed_at = ?, updated_at = ?
         WHERE id = ? AND closed_at IS NULL
       `),
+      closeAllStoreSessions: db.prepare(`
+        UPDATE sessions
+        SET closed_at = ?, handoff_active = 0, updated_at = ?
+        WHERE store_id = ? AND closed_at IS NULL
+      `),
       insertSession: db.prepare(`
         INSERT INTO sessions (
           store_id, phone, customer_name, is_sandbox, handoff_active,
@@ -303,6 +308,21 @@ class SessionStore {
     const nowIso = now.toISOString();
     this.stmts.closeSession.run(nowIso, nowIso, Number(existing.id));
     return true;
+  }
+
+  /**
+   * Encerra/reseta todas as sessões abertas (incluindo handoff humano) de uma loja.
+   * Acionado quando o lojista desliga a IA geral, garantindo que todos os clientes
+   * comecem uma sessão limpa ao religar o atendimento automático.
+   */
+  resetAllStoreSessions(storeId, now = new Date()) {
+    const nowIso = now.toISOString();
+    const info = this.stmts.closeAllStoreSessions.run(
+      nowIso,
+      nowIso,
+      Number(storeId)
+    );
+    return Number(info?.changes || 0);
   }
 
   /**

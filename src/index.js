@@ -286,6 +286,19 @@ async function startChatbotService(
 }
 
 if (require.main === module) {
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      '[chatbot-ia] unhandledRejection capturada (processo mantido ativo):',
+      reason instanceof Error ? reason.stack || reason.message : reason
+    );
+  });
+  process.on('uncaughtException', (err) => {
+    console.error(
+      '[chatbot-ia] uncaughtException capturada (processo mantido ativo):',
+      err?.stack || err?.message || err
+    );
+  });
+
   startChatbotService()
     .then((runtime) => {
       const addr = runtime.server.address();
