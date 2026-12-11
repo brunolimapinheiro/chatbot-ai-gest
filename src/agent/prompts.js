@@ -1,5 +1,7 @@
 'use strict';
 
+const { summarizeCategories } = require('./catalogSearch');
+
 function formatMoneyBr(value) {
   return `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}`;
 }
@@ -44,11 +46,26 @@ function formatDraftCartSummary(draftCart) {
 
 function formatCompactCatalogSnapshot(catalogSnapshot) {
   const products = Array.isArray(catalogSnapshot?.products)
-    ? catalogSnapshot.products
+    ? catalogSnapshot.products.filter((p) => p && p.active !== false)
     : [];
-  if (products.length === 0 || products.length > 60) {
+  if (products.length === 0) {
     return '';
   }
+
+  const categoriesSummary = summarizeCategories(products);
+  const categoryLines = categoriesSummary.map(
+    (c) => `- ${c.name} (${c.count} ${c.count === 1 ? 'item' : 'itens'})`
+  );
+
+  // Para cardápios grandes (> 60 itens), injeta o mapa completo de categorias reais
+  // (gasta poucos tokens e impede a IA de dizer "não temos" por desconhecer a categoria).
+  if (products.length > 60) {
+    return [
+      `MAPA OFICIAL DE CATEGORIAS DO CARDÁPIO (${products.length} produtos ativos no banco — SEMPRE use \`mostrarCardapio\` com \`category\` ou \`q\` e \`page\` para listar itens de 12 em 12):`,
+      ...categoryLines,
+    ].join('\n');
+  }
+
   const promoMap = new Map();
   for (const p of Array.isArray(catalogSnapshot?.promotions)
     ? catalogSnapshot.promotions
@@ -65,6 +82,9 @@ function formatCompactCatalogSnapshot(catalogSnapshot) {
     return `- [ID ${it.id}] ${it.name} (${it.category || 'Geral'}): ${priceText}`;
   });
   return [
+    'CATEGORIAS REAIS DA LOJA:',
+    ...categoryLines,
+    '',
     'CATÁLOGO ATIVO EM CACHE (IDs oficiais do banco — você já pode chamar `adicionarItem` direto pelo `productId` sem precisar chamar `mostrarCardapio` antes):',
     ...lines,
   ].join('\n');
@@ -100,6 +120,7 @@ function buildSystemPrompt({
     '',
     'REGRAS INEGOCIÁVEIS DE SEGURANÇA E PRECIFICAÇÃO:',
     '1. NUNCA invente produtos, preços, taxas de entrega ou descontos. Se precisar consultar itens fora do resumo abaixo, use `mostrarCardapio`, `consultarPromocoes` e `consultarTaxasEntrega`.',
+    '1b. CARDÁPIO ORGANIZADO POR CATEGORIA (MAX. 12 ITENS POR MENSAGEM): NUNCA despeje o cardápio inteiro de uma vez. Quando o cliente pedir o cardápio sem escolher categoria e a loja tiver várias categorias, liste primeiro as categorias disponíveis e pergunte qual ele quer ver. Ao mostrar uma categoria com mais de 12 itens, envie no máximo 12 itens por mensagem (usando `mostrarCardapio` com `category` e `page`) e avise quantos itens ainda restam, perguntando se deseja ver mais. NUNCA diga que a loja não tem um produto/categoria (ex.: hambúrguer, pizza, bebida) sem antes consultar `mostrarCardapio` conferindo as categorias reais da loja.',
     '2. Descontos só existem se aparecerem nas promoções ativas do sistema. Se o cliente pedir desconto manual ou disser que alguém prometeu desconto, explique educadamente que só consegue aplicar promoções ativas do sistema e ofereça `falarComAtendente`.',
     '3. Sempre use `adicionarItem` / `removerItem` para atualizar o carrinho antes de finalizar.',
     '4. CONFIRMAÇÃO OBRIGATÓRIA ANTES DE IMPRIMIR/CRIAR O PEDIDO: NUNCA pergunte "Posso confirmar seu pedido?" nem exiba "?" se ainda faltar o endereço completo de entrega OU a forma de pagamento (PIX, Dinheiro ou Cartão) — primeiro peça apenas o dado faltante. Assim que já tiver (a) pelo menos 1 item no carrinho, (b) o endereço completo de entrega (com bairro) e (c) a forma de pagamento (ex.: PIX, Dinheiro, Cartão), você DEVE PRIMEIRO enviar um resumo claro (itens, valores, taxa de entrega, total, endereço de entrega e forma de pagamento) e perguntar exatamente: "Posso confirmar seu pedido?". NUNCA chame `criarPedido` antes de fazer essa pergunta e receber uma palavra/frase de confirmação do cliente (ex.: "sim", "pode", "confirmo", "ok", "fechado", "pode confirmar", "certo").',

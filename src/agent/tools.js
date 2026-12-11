@@ -1,6 +1,11 @@
 'use strict';
 
 const { resolveEffectiveProductPrice, roundMoney } = require('./guardrails');
+const {
+  DEFAULT_PAGE_SIZE,
+  filterCatalogProducts,
+  paginateCatalogItems,
+} = require('./catalogSearch');
 
 /**
  * Especificação OpenAI Function Calling das 8 tools congeladas (§4 de DIVISAO_TAREFAS_CHATBOT_IA.md).
@@ -12,17 +17,29 @@ const TOOLS_OPENAI_SPEC = [
     function: {
       name: 'mostrarCardapio',
       description:
-        'Lista os produtos ativos do cardápio da loja com preços oficiais e promoções ativas. Pode filtrar por categoria ou termo de busca.',
+        'Consulta as categorias ou produtos ativos do cardápio da loja com preços oficiais e promoções. Use `onlyCategories: true` para listar só as categorias, ou filtre por `category`/`q` paginando de 12 em 12 (`page`).',
       parameters: {
         type: 'object',
         properties: {
           category: {
             type: 'string',
-            description: 'Categoria opcional para filtrar (ex.: Lanches, Bebidas).',
+            description: 'Categoria opcional para filtrar (ex.: Pizzas, Hambúrgueres, Bebidas).',
           },
           q: {
             type: 'string',
-            description: 'Texto opcional para buscar produto pelo nome.',
+            description: 'Texto opcional para buscar produto pelo nome ou tipo (ex.: hambúrguer, calabresa, coca).',
+          },
+          onlyCategories: {
+            type: 'boolean',
+            description: 'Quando true, retorna apenas a lista de categorias existentes com a quantidade de itens.',
+          },
+          page: {
+            type: 'integer',
+            description: 'Número da página (começa em 1) para ver mais itens de uma categoria grande.',
+          },
+          limit: {
+            type: 'integer',
+            description: 'Quantidade máxima de itens por página (padrão: 12).',
           },
         },
       },
@@ -376,20 +393,48 @@ async function executeAgentTool({
     switch (toolName) {
       case 'mostrarCardapio': {
         const [catalog, promoData] = await Promise.all([
-          gestBackClient.getCatalog(storeId, {
-            category: args.category || null,
-            q: args.q || null,
-            storeToken,
-          }),
+          gestBackClient.getCatalog(storeId, { storeToken }),
           gestBackClient.getPromotions(storeId, { storeToken }).catch(() => ({
             promotions: [],
           })),
         ]);
 
-        const activeProducts = (catalog.products || []).filter(
-          (p) => p && p.active !== false && p.isActive !== false
+        const {
+          products: matchedProducts,
+          matchedCategories,
+          categoriesSummary,
+        } = filterCatalogProducts(catalog.products || [], {
+          category: args.category || null,
+          q: args.q || null,
+        });
+
+        const allCategoryNames = categoriesSummary.length
+          ? categoriesSummary.map((c) => c.name)
+          : catalog.categories || [];
+
+        if (args.onlyCategories === true) {
+          result = {
+            ok: true,
+            storeName: catalog.storeName,
+            categories: allCategoryNames,
+            categoriesSummary,
+            products: [],
+            hint: 'Mostre ao cliente apenas as categorias disponíveis com a quantidade de opções e pergunte qual categoria ele quer ver.',
+          };
+          break;
+        }
+
+        const page = Number.parseInt(String(args.page ?? 1), 10) || 1;
+        const limit =
+          Number.parseInt(String(args.limit ?? DEFAULT_PAGE_SIZE), 10) ||
+          DEFAULT_PAGE_SIZE;
+
+        const { items: pageItems, pagination } = paginateCatalogItems(
+          matchedProducts,
+          { page, limit }
         );
-        const products = activeProducts.map((p) => {
+
+        const products = pageItems.map((p) => {
           const pricing = resolveEffectiveProductPrice(p, promoData.promotions);
           return {
             id: p.id,
@@ -404,11 +449,26 @@ async function executeAgentTool({
           };
         });
 
+        let hint;
+        if (products.length === 0) {
+          hint =
+            'Nenhum produto bateu com esse filtro exato. Confira `categoriesSummary` para ver as categorias reais da loja antes de dizer ao cliente que não existe, e ofereça as categorias disponíveis.';
+        } else if (!args.category && !args.q && categoriesSummary.length > 1 && pagination.hasMore) {
+          hint =
+            'O cardápio da loja tem muitas opções. Prefira listar as categorias de `categoriesSummary` primeiro e perguntar qual categoria o cliente quer ver, em vez de despejar todos os itens.';
+        } else if (pagination.hasMore) {
+          hint = `Mostre estes ${pagination.shownCount} itens (de ${pagination.totalMatching} no total) e avise que há mais ${pagination.remainingCount} opções disponíveis caso queira ver mais (próxima página: ${pagination.page + 1}).`;
+        }
+
         result = {
           ok: true,
           storeName: catalog.storeName,
-          categories: catalog.categories,
+          categories: allCategoryNames,
+          categoriesSummary,
+          matchedCategories,
+          pagination,
           products,
+          ...(hint ? { hint } : {}),
         };
         break;
       }

@@ -15,6 +15,7 @@ const {
   getStrictGuidedStage,
   buildWelcomeMessage,
   formatCatalogMenuReply,
+  formatCatalogCategoryPageReply,
   formatReservationPromptReply,
   formatPaymentMenuReply,
   formatHoursAndDeliveryReply,
@@ -22,6 +23,13 @@ const {
   checkBusinessHours,
 } = require('./keywordMatcher');
 const { buildSystemPrompt, formatMoneyBr } = require('./prompts');
+const {
+  DEFAULT_PAGE_SIZE,
+  filterCatalogProducts,
+  paginateCatalogItems,
+  resolveMatchingCategories,
+  summarizeCategories,
+} = require('./catalogSearch');
 const {
   TOOLS_OPENAI_SPEC,
   RESERVATION_TOOLS_OPENAI_SPEC,
@@ -55,6 +63,8 @@ class ChatbotOrchestrator {
     this.dailyTurnsLimit = deps.dailyTurnsLimit ?? 1500;
     this.strictGuidedFlow = Boolean(deps.strictGuidedFlow);
     this.enableKeywordRules = deps.enableKeywordRules !== false;
+    /** @type {Map<string, { category: string | null, page: number, hasMore: boolean }>} */
+    this.catalogBrowseState = new Map();
     /** @type {Map<string, Promise<any>>} */
     this.phoneLocks = new Map();
     this.suspiciousTracker = new SuspiciousActivityTracker();
@@ -451,6 +461,19 @@ class ChatbotOrchestrator {
               promosRes?.promotions || [],
               storeConfig.storeName || catalog?.storeName || 'nossa loja'
             );
+            const activeCount = (catalog?.products || []).filter(
+              (p) => p && p.active !== false
+            ).length;
+            const cats = summarizeCategories(catalog?.products || []);
+            if (cats.length === 1 && activeCount > DEFAULT_PAGE_SIZE) {
+              this.catalogBrowseState.set(session.id, {
+                category: cats[0].name,
+                page: 1,
+                hasMore: true,
+              });
+            } else {
+              this.catalogBrowseState.delete(session.id);
+            }
           } catch (_) {}
 
           const finalCatalogReply =
@@ -605,7 +628,23 @@ class ChatbotOrchestrator {
           toolCalls: [],
         };
       }
-      // Se stage === 'STAGE3_AI', segue normalmente para a IA abaixo!
+      // Se stage === 'STAGE3_AI', tenta primeiro navegação direta de categoria / "ver mais" (0 tokens)
+      // quando o cliente acabou de ver o índice do cardápio ou uma página parcial.
+      if (stage === 'STAGE3_AI') {
+        const browseReply = await this._tryZeroTokenCatalogBrowse({
+          session,
+          storeId,
+          storeToken,
+          storeConfig,
+          text,
+          recentMessages: existingHistory,
+          now,
+        });
+        if (browseReply) {
+          return browseReply;
+        }
+      }
+      // Segue normalmente para a IA abaixo!
     }
 
     // 4.5. Limite diário de turnos de IA por loja (IA-25 -> handoff em excedente)
@@ -661,7 +700,7 @@ class ChatbotOrchestrator {
                 .catch(() => ({ promotions: [] }))
             : Promise.resolve({ promotions: [] }),
         ]);
-        if (cat && Array.isArray(cat.products) && cat.products.length <= 60) {
+        if (cat && Array.isArray(cat.products) && cat.products.length > 0) {
           catalogSnapshot = {
             products: cat.products,
             promotions: promos?.promotions || [],
@@ -947,6 +986,195 @@ class ChatbotOrchestrator {
       draftCart: updatedCart,
       toolCalls: ['criarPedido'],
     };
+  }
+
+  /**
+   * Navegação rápida de categorias e paginação ("ver mais") sem gastar tokens de IA
+   * quando o cliente acabou de abrir o cardápio ou está paginando uma categoria grande.
+   */
+  async _tryZeroTokenCatalogBrowse({
+    session,
+    storeId,
+    storeToken,
+    storeConfig,
+    text,
+    recentMessages,
+    now,
+  }) {
+    if (typeof this.gestBackClient.getCatalog !== 'function') {
+      return null;
+    }
+
+    const raw = String(text || '').trim();
+    if (!raw || raw.length > 48) {
+      return null;
+    }
+
+    const normalized = raw
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[?!.,;:]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!normalized) return null;
+
+    const cursor = this.catalogBrowseState.get(session.id) || null;
+    const isSeeMoreRequest =
+      /^(?:ver\s+mais|mais|mais\s+opcoes|mostrar\s+mais|mostra\s+mais|restante|ver\s+o\s+restante|ver\s+restante|proxima|proximo|continua|continuar)$/.test(
+        normalized
+      );
+
+    let lastAssistantProvider = '';
+    for (let i = (recentMessages || []).length - 1; i >= 0; i -= 1) {
+      if (recentMessages[i]?.role === 'assistant') {
+        lastAssistantProvider = String(
+          recentMessages[i].providerUsed || recentMessages[i].provider || ''
+        );
+        break;
+      }
+    }
+
+    const justBrowsedCatalog =
+      lastAssistantProvider === 'menu_catalog' ||
+      lastAssistantProvider === 'menu_catalog_page';
+
+    if (isSeeMoreRequest && cursor && cursor.hasMore) {
+      try {
+        const [catalog, promosRes] = await Promise.all([
+          this.gestBackClient.getCatalog(storeId, { storeToken }),
+          typeof this.gestBackClient.getPromotions === 'function'
+            ? this.gestBackClient
+                .getPromotions(storeId, { storeToken })
+                .catch(() => ({ promotions: [] }))
+            : Promise.resolve({ promotions: [] }),
+        ]);
+
+        const { products } = filterCatalogProducts(catalog?.products || [], {
+          category: cursor.category,
+        });
+        const nextPage = cursor.page + 1;
+        const { items, pagination } = paginateCatalogItems(products, {
+          page: nextPage,
+          limit: DEFAULT_PAGE_SIZE,
+        });
+
+        const reply = formatCatalogCategoryPageReply({
+          categoryName: cursor.category,
+          products: items,
+          promotions: promosRes?.promotions || [],
+          pagination,
+          storeName: storeConfig.storeName || catalog?.storeName || 'nossa loja',
+        });
+        if (!reply) return null;
+
+        if (pagination.hasMore) {
+          this.catalogBrowseState.set(session.id, {
+            category: cursor.category,
+            page: pagination.page,
+            hasMore: true,
+          });
+        } else {
+          this.catalogBrowseState.delete(session.id);
+        }
+
+        this.sessionStore.appendMessage(session.id, 'user', text, null, now);
+        this.sessionStore.appendMessage(
+          session.id,
+          'assistant',
+          reply,
+          'menu_catalog_page',
+          now
+        );
+        return {
+          reply,
+          providerUsed: 'menu_catalog_page',
+          fallbackTriggered: false,
+          draftCart: this.sessionStore.getDraftCart(session.id),
+          toolCalls: [],
+        };
+      } catch (_) {
+        return null;
+      }
+    }
+
+    if (!justBrowsedCatalog) {
+      return null;
+    }
+
+    // Nunca intercepta frases de pedido, quantidade, pagamento ou endereço (essas vão para a IA)
+    if (
+      /\d/.test(normalized) ||
+      /\b(quero|queria|pedir|manda|me\s+ve|adiciona|adicionar|coloca|tira|remove|fechar|confirmar|confirmo|pix|dinheiro|cartao|rua|avenida|bairro|entrega|retirada|reservar|reserva|mesa)\b/.test(
+        normalized
+      )
+    ) {
+      return null;
+    }
+
+    try {
+      const [catalog, promosRes] = await Promise.all([
+        this.gestBackClient.getCatalog(storeId, { storeToken }),
+        typeof this.gestBackClient.getPromotions === 'function'
+          ? this.gestBackClient
+              .getPromotions(storeId, { storeToken })
+              .catch(() => ({ promotions: [] }))
+          : Promise.resolve({ promotions: [] }),
+      ]);
+
+      const categoriesSummary = summarizeCategories(catalog?.products || []);
+      const matched = resolveMatchingCategories(normalized, categoriesSummary);
+      if (matched.length === 0) {
+        return null;
+      }
+
+      const targetCategory = matched[0];
+      const { products } = filterCatalogProducts(catalog?.products || [], {
+        category: targetCategory,
+      });
+      const { items, pagination } = paginateCatalogItems(products, {
+        page: 1,
+        limit: DEFAULT_PAGE_SIZE,
+      });
+
+      const reply = formatCatalogCategoryPageReply({
+        categoryName: targetCategory,
+        products: items,
+        promotions: promosRes?.promotions || [],
+        pagination,
+        storeName: storeConfig.storeName || catalog?.storeName || 'nossa loja',
+      });
+      if (!reply) return null;
+
+      if (pagination.hasMore) {
+        this.catalogBrowseState.set(session.id, {
+          category: targetCategory,
+          page: 1,
+          hasMore: true,
+        });
+      } else {
+        this.catalogBrowseState.delete(session.id);
+      }
+
+      this.sessionStore.appendMessage(session.id, 'user', text, null, now);
+      this.sessionStore.appendMessage(
+        session.id,
+        'assistant',
+        reply,
+        'menu_catalog_page',
+        now
+      );
+      return {
+        reply,
+        providerUsed: 'menu_catalog_page',
+        fallbackTriggered: false,
+        draftCart: this.sessionStore.getDraftCart(session.id),
+        toolCalls: [],
+      };
+    } catch (_) {
+      return null;
+    }
   }
 }
 

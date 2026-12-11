@@ -1,6 +1,11 @@
 'use strict';
 
 const { HANDOFF_PATTERNS, DAY_KEYS } = require('./variable-configuration');
+const {
+  DEFAULT_PAGE_SIZE,
+  summarizeCategories,
+  paginateCatalogItems,
+} = require('./catalogSearch');
 
 function normalizeForMatch(str) {
   return String(str || '')
@@ -24,6 +29,7 @@ const MENU_OPEN_PROVIDERS = new Set(['greeting', 'menu_retry']);
 
 const STAGE2_COMPLETED_PROVIDERS = new Set([
   'menu_catalog',
+  'menu_catalog_page',
   'menu_order_prompt',
   'menu_reservation_prompt',
   'menu_payment',
@@ -235,55 +241,106 @@ function formatMoneyBr(value) {
   return `R$ ${num.toFixed(2).replace('.', ',')}`;
 }
 
-/**
- * Formata o cardápio real do banco (`gest-back`) sem gastar tokens de IA.
- */
-function formatCatalogMenuReply(catalog, promotions = [], storeName = 'nossa loja') {
-  const products = Array.isArray(catalog?.products) ? catalog.products : [];
-  if (products.length === 0) return null;
-
+function buildPromoLookup(promotions = []) {
   const promoByProductId = new Map();
   for (const p of Array.isArray(promotions) ? promotions : []) {
     if (p?.productId && Number(p.promotionalPrice) > 0) {
       promoByProductId.set(Number(p.productId), p);
     }
   }
+  return promoByProductId;
+}
 
-  const byCategory = new Map();
-  for (const prod of products) {
-    const cat = prod.category || 'Geral';
-    if (!byCategory.has(cat)) byCategory.set(cat, []);
-    byCategory.get(cat).push(prod);
+function formatCatalogProductLine(item, promoByProductId) {
+  const promo = promoByProductId.get(Number(item.id));
+  if (promo) {
+    return `• ${item.name} — ~${formatMoneyBr(promo.originalPrice || item.price)}~ *${formatMoneyBr(promo.promotionalPrice)}* 🔥`;
+  }
+  return `• ${item.name} — ${formatMoneyBr(item.price)}`;
+}
+
+/**
+ * Formata uma página (até 12 itens) de uma categoria específica do cardápio (0 tokens).
+ */
+function formatCatalogCategoryPageReply({
+  categoryName,
+  products = [],
+  promotions = [],
+  pagination = null,
+  storeName = 'nossa loja',
+}) {
+  const list = Array.isArray(products) ? products : [];
+  if (list.length === 0) return null;
+
+  const promoByProductId = buildPromoLookup(promotions);
+  const title = categoryName
+    ? `📋 *${categoryName} — ${storeName}*`
+    : `📋 *Cardápio — ${storeName}*`;
+  const lines = [title, ''];
+
+  for (const item of list) {
+    lines.push(formatCatalogProductLine(item, promoByProductId));
   }
 
-  const lines = [`📋 *Cardápio — ${storeName}*`];
-  let shown = 0;
-  const maxItems = 35;
-
-  for (const [cat, items] of byCategory.entries()) {
-    if (shown >= maxItems) break;
-    lines.push(`\n*${cat}*`);
-    for (const item of items) {
-      if (shown >= maxItems) break;
-      const promo = promoByProductId.get(Number(item.id));
-      if (promo) {
-        lines.push(
-          `• ${item.name} — ~${formatMoneyBr(promo.originalPrice || item.price)}~ *${formatMoneyBr(promo.promotionalPrice)}* 🔥`
-        );
-      } else {
-        lines.push(`• ${item.name} — ${formatMoneyBr(item.price)}`);
-      }
-      shown += 1;
-    }
+  if (pagination && pagination.hasMore) {
+    const shownUpTo =
+      (pagination.page - 1) * pagination.limit + pagination.shownCount;
+    lines.push(
+      `\n_Mostrando ${shownUpTo} de ${pagination.totalMatching} opções (faltam ${pagination.remainingCount}). Digite *"ver mais"* para ver o restante ou já me diga o que deseja pedir!_ 😊`
+    );
+  } else {
+    lines.push(
+      '\nPara pedir, é só digitar o item e a quantidade (ou o nome de outra categoria) 😊'
+    );
   }
 
-  const remaining = products.length - shown;
-  if (remaining > 0) {
-    lines.push(`\n_...e mais ${remaining} item(ns)! Pode perguntar por qualquer produto._`);
-  }
-
-  lines.push('\nPara pedir, é só digitar o que deseja (ex.: *"quero 2 itens..."*) 😊');
   return lines.join('\n');
+}
+
+/**
+ * Formata o cardápio real do banco (`gest-back`) sem gastar tokens de IA.
+ * - Se houver várias categorias e mais de 12 produtos: lista primeiro só as categorias
+ *   (evitando textão no WhatsApp).
+ * - Se o catálogo for pequeno (<= 12 itens) ou de categoria única: mostra até 12 itens por vez.
+ */
+function formatCatalogMenuReply(catalog, promotions = [], storeName = 'nossa loja') {
+  const products = (Array.isArray(catalog?.products) ? catalog.products : []).filter(
+    (p) => p && p.active !== false
+  );
+  if (products.length === 0) return null;
+
+  const categoriesSummary = summarizeCategories(products);
+
+  if (categoriesSummary.length > 1 && products.length > DEFAULT_PAGE_SIZE) {
+    const lines = [
+      `📋 *Cardápio — ${storeName}*`,
+      '',
+      'Escolha uma categoria para ver as opções:',
+    ];
+    for (const cat of categoriesSummary) {
+      const label = cat.count === 1 ? 'opção' : 'opções';
+      lines.push(`• *${cat.name}* (${cat.count} ${label})`);
+    }
+    lines.push(
+      '\nQual categoria você quer ver primeiro? (Ou digite o nome do item que procura 😊)'
+    );
+    return lines.join('\n');
+  }
+
+  const { items, pagination } = paginateCatalogItems(products, {
+    page: 1,
+    limit: DEFAULT_PAGE_SIZE,
+  });
+  const singleCategory =
+    categoriesSummary.length === 1 ? categoriesSummary[0].name : null;
+
+  return formatCatalogCategoryPageReply({
+    categoryName: singleCategory,
+    products: items,
+    promotions,
+    pagination,
+    storeName,
+  });
 }
 
 /**
@@ -477,6 +534,7 @@ module.exports = {
   renderStoreTemplate,
   buildWelcomeMessage,
   formatCatalogMenuReply,
+  formatCatalogCategoryPageReply,
   formatReservationPromptReply,
   formatPaymentMenuReply,
   formatHoursAndDeliveryReply,
