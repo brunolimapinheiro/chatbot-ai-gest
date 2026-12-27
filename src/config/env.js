@@ -15,6 +15,12 @@ function parseIntOrDefault(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseFloatInRange(value, fallback, min, max) {
+  const parsed = Number.parseFloat(String(value ?? ''));
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
 function parseStoreTokens(rawJson) {
   if (!rawJson || !String(rawJson).trim()) {
     return {};
@@ -67,6 +73,7 @@ function buildProviderCatalog(envObj) {
         'https://generativelanguage.googleapis.com/v1beta/openai'
       ).replace(/\/+$/, ''),
       model: (envObj.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      fallbackModels: parseCsvWithDefault(envObj.GEMINI_FALLBACK_MODELS, []),
     },
     groq: {
       name: 'groq',
@@ -75,6 +82,7 @@ function buildProviderCatalog(envObj) {
         envObj.GROQ_BASE_URL || 'https://api.groq.com/openai/v1'
       ).replace(/\/+$/, ''),
       model: (envObj.GROQ_MODEL || 'llama-3.3-70b-versatile').trim(),
+      fallbackModels: parseCsvWithDefault(envObj.GROQ_FALLBACK_MODELS, []),
     },
     mistral: {
       name: 'mistral',
@@ -125,6 +133,21 @@ function buildProviderCatalog(envObj) {
 
 function loadEnv(overrides = {}) {
   const merged = { ...process.env, ...overrides };
+  // Isola chamadas programáticas (testes com overrides) de variáveis GEMINI_*/GROQ_* definidas no .env local
+  if (Object.prototype.hasOwnProperty.call(overrides, 'LLM_PROVIDERS')) {
+    if (!Object.prototype.hasOwnProperty.call(overrides, 'GEMINI_MODEL')) {
+      delete merged.GEMINI_MODEL;
+    }
+    if (!Object.prototype.hasOwnProperty.call(overrides, 'GEMINI_FALLBACK_MODELS')) {
+      delete merged.GEMINI_FALLBACK_MODELS;
+    }
+    if (!Object.prototype.hasOwnProperty.call(overrides, 'GROQ_MODEL')) {
+      delete merged.GROQ_MODEL;
+    }
+    if (!Object.prototype.hasOwnProperty.call(overrides, 'GROQ_FALLBACK_MODELS')) {
+      delete merged.GROQ_FALLBACK_MODELS;
+    }
+  }
   const rootDir = path.resolve(__dirname, '../..');
 
   const rawDbPath = (merged.SQLITE_DB_PATH || '').trim();
@@ -174,6 +197,23 @@ function loadEnv(overrides = {}) {
     metaVerifyToken: (merged.META_VERIFY_TOKEN || '').trim(),
     metaAppSecret: (merged.META_APP_SECRET || '').trim(),
     llmTimeoutMs: parseIntOrDefault(merged.LLM_TIMEOUT_MS, 15000),
+    llmFailoverTimeoutMs: parseIntOrDefault(
+      merged.LLM_FAILOVER_TIMEOUT_MS,
+      8000
+    ),
+    llmMaxConcurrent: Math.min(
+      100,
+      Math.max(1, parseIntOrDefault(merged.LLM_MAX_CONCURRENT, 12))
+    ),
+    llmRateLimitRetryDelayMs: parseIntOrDefault(
+      merged.LLM_RATE_LIMIT_RETRY_DELAY_MS,
+      1200
+    ),
+    llmMaxTokens: Math.min(
+      4096,
+      Math.max(256, parseIntOrDefault(merged.LLM_MAX_TOKENS, 1024))
+    ),
+    llmTemperature: parseFloatInRange(merged.LLM_TEMPERATURE, 0.45, 0, 1),
     openrouterModelTimeoutMs: parseIntOrDefault(
       merged.OPENROUTER_MODEL_TIMEOUT_MS,
       18000

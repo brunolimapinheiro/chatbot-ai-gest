@@ -53,11 +53,22 @@ class OpenAiCompatibleClient {
   /**
    * @param {{
    *   timeoutMs?: number,
+   *   defaultMaxTokens?: number,
+   *   defaultTemperature?: number,
    *   fetchImpl?: typeof fetch
    * }} options
    */
   constructor(options = {}) {
     this.timeoutMs = options.timeoutMs ?? 15000;
+    this.defaultMaxTokens =
+      Number.isFinite(Number(options.defaultMaxTokens)) &&
+      Number(options.defaultMaxTokens) > 0
+        ? Number(options.defaultMaxTokens)
+        : 1024;
+    this.defaultTemperature =
+      Number.isFinite(Number(options.defaultTemperature))
+        ? Number(options.defaultTemperature)
+        : 0.45;
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
   }
 
@@ -66,14 +77,16 @@ class OpenAiCompatibleClient {
    *   provider: { name: string, apiKey: string, baseUrl: string, model: string },
    *   messages: Array<object>,
    *   tools?: Array<object>,
-   *   temperature?: number
+   *   temperature?: number,
+   *   maxTokens?: number
    * }} params
    */
   async chatCompletion({
     provider,
     messages,
     tools = [],
-    temperature = 0.2,
+    temperature = null,
+    maxTokens = null,
     timeoutMs = null,
   }) {
     if (!provider?.apiKey) {
@@ -83,11 +96,23 @@ class OpenAiCompatibleClient {
       );
     }
 
+    const effectiveTemperature =
+      temperature !== null && Number.isFinite(Number(temperature))
+        ? Number(temperature)
+        : this.defaultTemperature;
+    const effectiveMaxTokens =
+      maxTokens !== null &&
+      Number.isFinite(Number(maxTokens)) &&
+      Number(maxTokens) > 0
+        ? Number(maxTokens)
+        : this.defaultMaxTokens;
+
     const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const payload = {
       model: provider.model,
       messages,
-      temperature,
+      temperature: effectiveTemperature,
+      max_tokens: effectiveMaxTokens,
     };
 
     const headers = {

@@ -174,6 +174,11 @@ async function startChatbotService(
     providers: customEnv.llmProviders,
     ...(llmClient ? { client: llmClient } : {}),
     timeoutMs: customEnv.llmTimeoutMs,
+    failoverTimeoutMs: customEnv.llmFailoverTimeoutMs,
+    maxConcurrent: customEnv.llmMaxConcurrent,
+    rateLimitRetryDelayMs: customEnv.llmRateLimitRetryDelayMs,
+    maxTokens: customEnv.llmMaxTokens,
+    temperature: customEnv.llmTemperature,
     modelTimeoutMs: customEnv.openrouterModelTimeoutMs,
     slowCooldownMs: customEnv.openrouterSlowCooldownMs,
     failureThreshold: customEnv.llmCbFailureThreshold,
@@ -201,7 +206,6 @@ async function startChatbotService(
       phone,
       customerName: pushName,
       text,
-      isSandbox: false,
     });
     return result.reply;
   };

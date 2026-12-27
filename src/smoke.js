@@ -502,23 +502,7 @@ async function runSmokePhase1And2() {
       'Repetição na mesma sessão NÃO pode duplicar pedido no gest-back!'
     );
 
-    // H. Sandbox via HTTP /internal/sandbox/1 (simula pedido sem tocar em ordersCreatedCount!)
-    const sbxRes = await fetch(`${baseUrl}/internal/sandbox/1`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Chatbot-Secret': 'smoke-secret-123',
-      },
-      body: JSON.stringify({
-        sessionId: 'dono-teste',
-        message: 'Qual a chave pix?',
-      }),
-    });
-    assert.equal(sbxRes.status, 200);
-    const sbxBody = await sbxRes.json();
-    assert.equal(sbxBody.providerUsed, 'keyword_rule');
-
-    // I. Queda total de todos os provedores -> Fallback humano amigável sem exceção (IA-18)
+    // H. Queda total de todos os provedores -> Fallback humano amigável sem exceção (IA-18)
     scenarioStep = 'ALL_DOWN';
     const turnDown = await runtime.orchestrator.handleTurn({
       storeId: 1,

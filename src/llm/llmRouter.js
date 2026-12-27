@@ -1,6 +1,7 @@
 'use strict';
 
 const { CircuitBreaker } = require('./circuitBreaker');
+const { ConcurrencyLimiter } = require('./concurrencyLimiter');
 const { OpenAiCompatibleClient } = require('./openAiCompatibleClient');
 
 /**
@@ -26,19 +27,43 @@ class LlmRouter {
     this.providers = Array.isArray(options.providers) ? options.providers : [];
     this.client =
       options.client ||
-      new OpenAiCompatibleClient({ timeoutMs: options.timeoutMs ?? 15000 });
+      new OpenAiCompatibleClient({
+        timeoutMs: options.timeoutMs ?? 15000,
+        defaultMaxTokens: options.maxTokens ?? 1024,
+        defaultTemperature: options.temperature ?? 0.45,
+      });
     this.modelTimeoutMs =
       Number.isFinite(Number(options.modelTimeoutMs)) &&
       Number(options.modelTimeoutMs) > 0
         ? Number(options.modelTimeoutMs)
         : null;
+    this.failoverTimeoutMs =
+      Number.isFinite(Number(options.failoverTimeoutMs)) &&
+      Number(options.failoverTimeoutMs) > 0
+        ? Number(options.failoverTimeoutMs)
+        : 8000;
     this.slowCooldownMs =
       Number.isFinite(Number(options.slowCooldownMs)) &&
       Number(options.slowCooldownMs) > 0
         ? Number(options.slowCooldownMs)
         : 60000;
+    this.unavailableModelCooldownMs =
+      Number.isFinite(Number(options.unavailableModelCooldownMs)) &&
+      Number(options.unavailableModelCooldownMs) > 0
+        ? Number(options.unavailableModelCooldownMs)
+        : 60 * 60 * 1000;
+    this.concurrencyLimiter =
+      options.concurrencyLimiter ||
+      new ConcurrencyLimiter({ maxConcurrent: options.maxConcurrent ?? 12 });
+    this.rateLimitRetryDelayMs =
+      Number.isFinite(Number(options.rateLimitRetryDelayMs)) &&
+      Number(options.rateLimitRetryDelayMs) >= 0
+        ? Number(options.rateLimitRetryDelayMs)
+        : 1200;
     /** @type {Map<string, number>} modelId -> expiresAtMs (rebaixamento temporário de modelo lento) */
     this.slowModelCooldowns = new Map();
+    /** @type {Map<string, number>} modelId -> expiresAtMs (modelo indisponível HTTP 404 — pulado por 1h) */
+    this.unavailableModelCooldowns = new Map();
 
     /** @type {Map<string, CircuitBreaker>} */
     this.breakers = new Map();
@@ -58,6 +83,68 @@ class LlmRouter {
     return this.providers.filter((p) => Boolean(p.apiKey));
   }
 
+  getConcurrencySnapshot() {
+    return this.concurrencyLimiter.getSnapshot();
+  }
+
+  _hasHealthyBackupProviderAfter(configured, currentProviderIndex) {
+    for (let i = currentProviderIndex + 1; i < configured.length; i += 1) {
+      const breaker = this.breakers.get(configured[i].name);
+      if (!breaker || breaker.canExecute()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async _callChatCompletion({
+    provider,
+    messages,
+    tools,
+    timeoutMs = null,
+    allowRateLimitRetry = false,
+  }) {
+    const requestParams = {
+      provider,
+      messages,
+      tools,
+      ...(timeoutMs ? { timeoutMs } : {}),
+    };
+
+    try {
+      return await this.concurrencyLimiter.run(() =>
+        this.client.chatCompletion(requestParams)
+      );
+    } catch (err) {
+      const isTransientRateLimit =
+        Boolean(err?.isRateLimit || err?.status === 429) &&
+        !/free-models-per-day/i.test(String(err?.message || ''));
+
+      if (
+        !allowRateLimitRetry ||
+        !isTransientRateLimit ||
+        this.rateLimitRetryDelayMs <= 0
+      ) {
+        throw err;
+      }
+
+      const waitMs = Math.min(
+        Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0
+          ? err.retryAfterMs
+          : this.rateLimitRetryDelayMs,
+        2500
+      );
+      console.warn(
+        `[llmRouter] HTTP 429 transitório em '${provider.name}/${provider.model}'; aguardando ${waitMs}ms para nova tentativa...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+      return this.concurrencyLimiter.run(() =>
+        this.client.chatCompletion(requestParams)
+      );
+    }
+  }
+
   getBreakersSnapshot(nowMs = Date.now()) {
     const list = [];
     for (const p of this.providers) {
@@ -73,12 +160,11 @@ class LlmRouter {
   }
 
   /**
-   * Expande um provedor OpenRouter em sua cascata ordenada de modelos (`OPENROUTER_MODEL` + `OPENROUTER_FALLBACK_MODELS`),
-   * colocando modelos em cooldown de lentidão por último para priorizar respostas rápidas.
+   * Expande um provedor com múltiplos modelos (`model` + `fallbackModels`, ex.: OpenRouter ou Gemini)
+   * em sua cascata ordenada, pulando modelos `HTTP 404` por 1h e rebaixando modelos lentos/falhos.
    */
   resolveCandidateList(provider) {
     if (
-      provider.name !== 'openrouter' ||
       !Array.isArray(provider.fallbackModels) ||
       provider.fallbackModels.length === 0
     ) {
@@ -95,8 +181,16 @@ class LlmRouter {
     const nowMs = Date.now();
     const healthy = [];
     const cooledDown = [];
+    const unavailable = [];
 
     for (const modelId of uniqueModels) {
+      const unavailExp = this.unavailableModelCooldowns.get(modelId) || 0;
+      if (unavailExp > nowMs) {
+        unavailable.push(modelId);
+        continue;
+      }
+      if (unavailExp > 0) this.unavailableModelCooldowns.delete(modelId);
+
       const exp = this.slowModelCooldowns.get(modelId) || 0;
       if (exp > nowMs) {
         cooledDown.push(modelId);
@@ -106,7 +200,8 @@ class LlmRouter {
       }
     }
 
-    const orderedModels = [...healthy, ...cooledDown];
+    const activeModels = [...healthy, ...cooledDown];
+    const orderedModels = activeModels.length > 0 ? activeModels : unavailable;
     return orderedModels.map((modelId) => ({
       ...provider,
       model: modelId,
@@ -118,6 +213,14 @@ class LlmRouter {
   markModelSlowOrFailed(modelId) {
     if (!modelId) return;
     this.slowModelCooldowns.set(modelId, Date.now() + this.slowCooldownMs);
+  }
+
+  markModelUnavailable(modelId) {
+    if (!modelId) return;
+    this.unavailableModelCooldowns.set(
+      modelId,
+      Date.now() + this.unavailableModelCooldownMs
+    );
   }
 
   /**
@@ -175,11 +278,21 @@ class LlmRouter {
 
       for (let cIndex = 0; cIndex < candidates.length; cIndex += 1) {
         const provider = candidates[cIndex];
-        const isMultiModelOpenRouter =
-          baseProvider.name === 'openrouter' && candidates.length > 1;
-        const perCallTimeoutMs = isMultiModelOpenRouter
-          ? this.modelTimeoutMs || this.client.timeoutMs
-          : null;
+        const isMultiModelProvider = candidates.length > 1;
+        const isLastAvailableCandidate =
+          cIndex === candidates.length - 1 &&
+          !this._hasHealthyBackupProviderAfter(configured, pIndex);
+        let perCallTimeoutMs = null;
+        if (!isLastAvailableCandidate) {
+          // Quando há outro modelo/provedor saudável na fila, corta mais rápido (ex.: 8s)
+          // para evitar prender o cliente esperando um servidor travado.
+          perCallTimeoutMs = Math.min(
+            this.failoverTimeoutMs,
+            this.client.timeoutMs
+          );
+        } else if (isMultiModelProvider && baseProvider.name === 'openrouter') {
+          perCallTimeoutMs = this.modelTimeoutMs || this.client.timeoutMs;
+        }
 
         if (
           attemptedProviders.length > 0 &&
@@ -201,11 +314,12 @@ class LlmRouter {
           let finalContent = '';
 
           for (let round = 0; round < maxToolRounds; round += 1) {
-            const completion = await this.client.chatCompletion({
+            const completion = await this._callChatCompletion({
               provider,
               messages: workingMessages,
               tools: toolsSpec,
-              ...(perCallTimeoutMs ? { timeoutMs: perCallTimeoutMs } : {}),
+              timeoutMs: perCallTimeoutMs,
+              allowRateLimitRetry: isLastAvailableCandidate,
             });
 
             if (!completion.toolCalls || completion.toolCalls.length === 0) {
@@ -234,11 +348,12 @@ class LlmRouter {
 
             // Caso atinja a última rodada de tools sem texto final, solicita fechamento textual sem tools
             if (round === maxToolRounds - 1) {
-              const closing = await this.client.chatCompletion({
+              const closing = await this._callChatCompletion({
                 provider,
                 messages: workingMessages,
                 tools: [],
-                ...(perCallTimeoutMs ? { timeoutMs: perCallTimeoutMs } : {}),
+                timeoutMs: perCallTimeoutMs,
+                allowRateLimitRetry: isLastAvailableCandidate,
               });
               finalContent = String(closing.content || '').trim();
             }
@@ -252,7 +367,7 @@ class LlmRouter {
 
           const elapsedMs = Date.now() - attemptStartMs;
           if (
-            isMultiModelOpenRouter &&
+            isMultiModelProvider &&
             perCallTimeoutMs &&
             elapsedMs >= perCallTimeoutMs
           ) {
@@ -270,6 +385,10 @@ class LlmRouter {
             cIndex > 0 ||
             attemptedProviders.some((a) => a.skipped);
 
+          console.log(
+            `[llmRouter] resposta OK via '${provider.name}/${provider.model}' (${elapsedMs}ms${toolCallsExecuted.length > 0 ? `, ${toolCallsExecuted.length} tool(s)` : ''}${usedBackupProvider ? ', fallback' : ''}).`
+          );
+
           return {
             ok: true,
             reply: finalContent,
@@ -282,10 +401,18 @@ class LlmRouter {
           };
         } catch (err) {
           lastError = err;
-          if (isMultiModelOpenRouter) {
+          if (isMultiModelProvider) {
+            if (Number(err?.status) === 404) {
+              this.markModelUnavailable(provider.model);
+              console.warn(
+                `[llmRouter] modelo ${provider.name} '${provider.model}' indisponível (HTTP 404). Colocado em pausa de 1h; alternando para próximo modelo...`
+              );
+              continue;
+            }
             this.markModelSlowOrFailed(provider.model);
             const msg = String(err?.message || '');
             const isDailyFreeCap =
+              provider.name === 'openrouter' &&
               /free-models-per-day/i.test(msg) &&
               String(provider.model || '').endsWith(':free');
 
@@ -312,7 +439,7 @@ class LlmRouter {
             }
 
             console.warn(
-              `[llmRouter] modelo OpenRouter '${provider.model}' falhou/estourou limite (${err.message}). Alternando para próximo modelo...`
+              `[llmRouter] modelo ${provider.name} '${provider.model}' falhou/estourou limite (${err.message}). Alternando para próximo modelo...`
             );
           } else {
             console.warn(
@@ -327,6 +454,11 @@ class LlmRouter {
       }
     }
 
+    const finalError = lastError?.message || 'ALL_LLM_PROVIDERS_FAILED';
+    console.warn(
+      `[llmRouter] nenhum provedor respondeu (${finalError}).`
+    );
+
     return {
       ok: false,
       reply: null,
@@ -335,7 +467,7 @@ class LlmRouter {
       fallbackTriggered: true,
       attemptedProviders,
       toolCallsExecuted: [],
-      error: lastError?.message || 'ALL_LLM_PROVIDERS_FAILED',
+      error: finalError,
     };
   }
 }

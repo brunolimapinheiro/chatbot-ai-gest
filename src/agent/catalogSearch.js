@@ -1,6 +1,6 @@
 'use strict';
 
-const DEFAULT_PAGE_SIZE = 12;
+const DEFAULT_PAGE_SIZE = 8;
 const MAX_PAGE_SIZE = 30;
 
 const STOP_WORDS = new Set([

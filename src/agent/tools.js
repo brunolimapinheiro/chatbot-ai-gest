@@ -150,7 +150,8 @@ const TOOLS_OPENAI_SPEC = [
           },
           deliveryAddress: {
             type: 'string',
-            description: 'Endereço completo de entrega (rua, número, complemento).',
+            description:
+              'Endereço completo de entrega com NOME DA RUA/AVENIDA obrigatório (ex.: Rua das Flores, 50, complemento). Não informe apenas o bairro.',
           },
           neighborhood: {
             type: 'string',
@@ -699,7 +700,17 @@ async function executeAgentTool({
           result = {
             ok: false,
             error: 'MISSING_ADDRESS',
-            message: 'Informe o endereço completo de entrega antes de finalizar.',
+            message:
+              'Informe o endereço completo de entrega (com nome da rua, número e bairro) antes de finalizar.',
+          };
+          break;
+        }
+        if (!hasValidStreetInAddress(deliveryAddress, neighborhood)) {
+          result = {
+            ok: false,
+            error: 'MISSING_STREET',
+            message:
+              'Falta o nome da rua/avenida no endereço de entrega (não basta informar apenas o bairro). Peça ao cliente o nome da rua e o número/referência antes de finalizar.',
           };
           break;
         }
@@ -753,31 +764,6 @@ async function executeAgentTool({
             paymentMethod,
             message:
               'Os dados do pedido já foram salvos no rascunho. Agora mostre o resumo completo (itens, valores, endereço de entrega e forma de pagamento) e pergunte exatamente: "Posso confirmar seu pedido?". Só chame `criarPedido` depois que o cliente responder confirmando.',
-          };
-          break;
-        }
-
-        // No Sandbox (IA-21), simula a confirmação sem gravar pedido real na fila da loja
-        if (session.isSandbox) {
-          const summary = summarizeCart(cart);
-          const simulatedOrderId = 900000 + Number(session.id);
-          sessionStore.saveDraftCart(session.id, {
-            submittedOrderId: simulatedOrderId,
-          });
-          result = {
-            ok: true,
-            simulated: true,
-            orderId: simulatedOrderId,
-            channel: 'whatsapp',
-            status: 'PENDENTE',
-            paymentStatus: 'PENDENTE',
-            deliveryAddress,
-            paymentMethod,
-            subtotal: summary.itemsSubtotal,
-            deliveryFee: summary.deliveryFee,
-            totalAmount: summary.totalAmount,
-            handoffActivated: Boolean(autoHandoffOnOrder),
-            duplicate: false,
           };
           break;
         }
@@ -850,9 +836,15 @@ async function executeAgentTool({
           },
           { storeToken }
         );
+        const shouldHandoff = availability?.reason === 'PARTY_TOO_LARGE';
+        if (shouldHandoff && typeof sessionStore.setHandoff === 'function') {
+          sessionStore.setHandoff(session.id, true);
+          session.handoffActive = true;
+        }
         result = {
           ok: true,
           ...availability,
+          ...(shouldHandoff ? { handoffActivated: true } : {}),
         };
         break;
       }
@@ -889,34 +881,41 @@ async function executeAgentTool({
           break;
         }
 
-        if (session.isSandbox) {
-          result = {
-            ok: true,
-            simulated: true,
-            reservationId: 800000 + Number(session.id),
-            status: 'CONFIRMADA',
-            customerName,
-            date,
-            time,
-            partySize,
-            notes,
-          };
-          break;
+        let created;
+        try {
+          created = await gestBackClient.createWhatsappReservation(
+            storeId,
+            {
+              channelReservationId: `wpp-res:${storeId}:${session.phone}:${session.id}:${date}:${time}`,
+              customerName,
+              customerPhone: session.phone,
+              partySize,
+              date,
+              time,
+              notes,
+            },
+            { storeToken }
+          );
+        } catch (err) {
+          const isPartyTooLarge =
+            err?.code === 'PARTY_TOO_LARGE' ||
+            err?.body?.reason === 'PARTY_TOO_LARGE' ||
+            err?.body?.error === 'PARTY_TOO_LARGE';
+          if (isPartyTooLarge && typeof sessionStore.setHandoff === 'function') {
+            sessionStore.setHandoff(session.id, true);
+            session.handoffActive = true;
+            result = {
+              ok: false,
+              error: 'PARTY_TOO_LARGE',
+              handoffActivated: true,
+              message:
+                err.message ||
+                'Para grupos acima do limite automático, já transferimos você para um atendente humano organizar a melhor mesa!',
+            };
+            break;
+          }
+          throw err;
         }
-
-        const created = await gestBackClient.createWhatsappReservation(
-          storeId,
-          {
-            channelReservationId: `wpp-res:${storeId}:${session.phone}:${session.id}:${date}:${time}`,
-            customerName,
-            customerPhone: session.phone,
-            partySize,
-            date,
-            time,
-            notes,
-          },
-          { storeToken }
-        );
 
         if (autoHandoffOnOrder && typeof sessionStore.setHandoff === 'function') {
           sessionStore.setHandoff(session.id, true);
@@ -964,6 +963,88 @@ async function executeAgentTool({
   return result;
 }
 
+function normalizeAddressText(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Valida se o endereço de entrega informado contém efetivamente um nome de rua/logradouro
+ * (sem exigir que a rua esteja previamente cadastrada no sistema).
+ * Bloqueia casos em que a IA envia apenas o nome do bairro, placeholders ou só um número.
+ */
+function hasValidStreetInAddress(deliveryAddress, neighborhood = '') {
+  const addr = normalizeAddressText(deliveryAddress);
+  if (!addr || addr.length < 4) return false;
+
+  if (
+    /^(?:pendente|a combinar|nao informado|sem endereco|nenhum|delivery|entrega|indefinido|tbd)$/.test(
+      addr
+    )
+  ) {
+    return false;
+  }
+
+  // Retirada no balcão/loja não precisa de nome de rua
+  if (
+    /\b(?:retirada|retirar|balcao|buscar\s+na\s+loja|pegar\s+na\s+loja)\b/.test(
+      addr
+    )
+  ) {
+    return true;
+  }
+
+  // Remove o nome do bairro (quando informado) para checar se realmente existe rua além do bairro
+  let withoutNeighborhood = addr;
+  const neigh = normalizeAddressText(neighborhood);
+  if (neigh && neigh.length >= 2) {
+    const escapedNeigh = neigh.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    withoutNeighborhood = withoutNeighborhood
+      .replace(new RegExp(`\\b(?:bairro\\s+)?${escapedNeigh}\\b`, 'g'), ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Se o texto só cita "bairro <algo>" sem mencionar nenhum logradouro, falta a rua
+  const streetPrefixRegex =
+    /\b(?:rua|r|avenida|av|travessa|trav|tv|alameda|al|estrada|est|rodovia|rod|praca|pca|largo|vila|conjunto|conj|quadra|qd|loteamento|lot|beco|viela|servidao|condominio|cond|residencial|res)\b/;
+  if (/\bbairro\b/.test(withoutNeighborhood) && !streetPrefixRegex.test(withoutNeighborhood)) {
+    return false;
+  }
+
+  // Se menciona prefixo de logradouro + algum identificador (ex.: "Rua A", "Av Brasil", "Quadra 5")
+  if (
+    /\b(?:rua|r|avenida|av|travessa|trav|tv|alameda|al|estrada|est|rodovia|rod|praca|pca|largo|conjunto|conj|quadra|qd|loteamento|lot|beco|viela|servidao|condominio|cond|residencial|res)\s+[a-z0-9]{1,}/.test(
+      withoutNeighborhood
+    )
+  ) {
+    return true;
+  }
+
+  // Sem prefixo explícito ("Coronel Cordeiro, 609"): exige texto de rua além de palavras genéricas e números
+  const strippedGeneric = withoutNeighborhood
+    .replace(
+      /\b(?:bairro|casa|cs|numero|num|no|n|apto|apt|apartamento|bloco|bl|lote|lt|cep|s\/n|sn|proximo|perto|ao|lado|de|da|do|dos|das|em|na|no)\b/g,
+      ' '
+    )
+    .replace(/\b\d+\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!strippedGeneric) return false;
+
+  const hasNumber = /\d/.test(withoutNeighborhood);
+  const words = strippedGeneric.split(' ').filter(Boolean);
+
+  // Sem prefixo "Rua/Av", aceita se tiver pelo menos 2 palavras de nome de rua OU (1 palavra >= 4 letras + número)
+  return words.length >= 2 || (hasNumber && strippedGeneric.length >= 4);
+}
+
 module.exports = {
   TOOLS_OPENAI_SPEC,
   RESERVATION_TOOLS_OPENAI_SPEC,
@@ -971,4 +1052,5 @@ module.exports = {
   executeAgentTool,
   summarizeCart,
   hasExplicitOrderConfirmation,
+  hasValidStreetInAddress,
 };

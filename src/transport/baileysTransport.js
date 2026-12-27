@@ -158,68 +158,73 @@ class BaileysTransport extends WhatsAppTransport {
 
     this.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify' || !Array.isArray(messages)) return;
+      // Dispara cada mensagem em paralelo na ordem exata de chegada:
+      // clientes diferentes não travam uns aos outros, enquanto o mesmo telefone
+      // continua serializado no orchestrator (`storeId:phone`) e na fila FIFO do LLM.
+      const tasks = messages.map((msg) => this._processIncomingMessage(msg));
+      await Promise.allSettled(tasks);
+    });
+  }
 
-      for (const msg of messages) {
-        if (!msg?.message || msg.key?.fromMe) continue;
-        const remoteJid = String(msg.key?.remoteJid || '');
-        // Ignora grupos, newsletters e status@broadcast (disciplina anti-ban)
-        if (
-          !remoteJid.endsWith('@s.whatsapp.net') &&
-          !remoteJid.endsWith('@lid')
-        ) {
-          continue;
-        }
+  async _processIncomingMessage(msg) {
+    if (!msg?.message || msg.key?.fromMe) return;
+    const remoteJid = String(msg.key?.remoteJid || '');
+    // Ignora grupos, newsletters e status@broadcast (disciplina anti-ban)
+    if (
+      !remoteJid.endsWith('@s.whatsapp.net') &&
+      !remoteJid.endsWith('@lid')
+    ) {
+      return;
+    }
 
-        // Deduplicação por msg.key.id (evita processamento duplo em handshake PreKey/@lid do WhatsApp)
-        const msgId = msg.key?.id ? String(msg.key.id) : '';
-        if (msgId) {
-          const nowMs = Date.now();
-          const seenAt = this.processedMessageIds.get(msgId);
-          if (seenAt && nowMs - seenAt < 5 * 60 * 1000) {
-            continue;
-          }
-          this.processedMessageIds.set(msgId, nowMs);
-          if (this.processedMessageIds.size > 2000) {
-            for (const [k, ts] of this.processedMessageIds.entries()) {
-              if (nowMs - ts >= 5 * 60 * 1000 || this.processedMessageIds.size > 1500) {
-                this.processedMessageIds.delete(k);
-              }
-            }
-          }
-        }
-
-        const text = extractTextFromBaileysMessage(msg.message).trim();
-        if (!text) continue;
-
-        const phone = normalizePhoneDigits(remoteJid);
-        if (!phone) continue;
-
-        this.state.lastSeenAt = new Date().toISOString();
-
-        if (typeof this.onIncomingMessage === 'function') {
-          await this.sendPresenceSafe(remoteJid, 'composing');
-          try {
-            const reply = await this.onIncomingMessage({
-              storeId: this.storeId,
-              phone,
-              pushName: msg.pushName || null,
-              text,
-            });
-            if (reply && String(reply).trim()) {
-              await this.sendText(phone, String(reply).trim(), remoteJid);
-            } else {
-              await this.sendPresenceSafe(remoteJid, 'paused');
-            }
-          } catch (err) {
-            await this.sendPresenceSafe(remoteJid, 'paused');
-            console.error(
-              `[baileys] erro inesperado ao processar mensagem na loja ${this.storeId}:`,
-              err.message
-            );
+    // Deduplicação por msg.key.id (evita processamento duplo em handshake PreKey/@lid do WhatsApp)
+    const msgId = msg.key?.id ? String(msg.key.id) : '';
+    if (msgId) {
+      const nowMs = Date.now();
+      const seenAt = this.processedMessageIds.get(msgId);
+      if (seenAt && nowMs - seenAt < 5 * 60 * 1000) {
+        return;
+      }
+      this.processedMessageIds.set(msgId, nowMs);
+      if (this.processedMessageIds.size > 2000) {
+        for (const [k, ts] of this.processedMessageIds.entries()) {
+          if (nowMs - ts >= 5 * 60 * 1000 || this.processedMessageIds.size > 1500) {
+            this.processedMessageIds.delete(k);
           }
         }
       }
-    });
+    }
+
+    const text = extractTextFromBaileysMessage(msg.message).trim();
+    if (!text) return;
+
+    const phone = normalizePhoneDigits(remoteJid);
+    if (!phone) return;
+
+    this.state.lastSeenAt = new Date().toISOString();
+
+    if (typeof this.onIncomingMessage !== 'function') return;
+
+    await this.sendPresenceSafe(remoteJid, 'composing');
+    try {
+      const reply = await this.onIncomingMessage({
+        storeId: this.storeId,
+        phone,
+        pushName: msg.pushName || null,
+        text,
+      });
+      if (reply && String(reply).trim()) {
+        await this.sendText(phone, String(reply).trim(), remoteJid);
+      } else {
+        await this.sendPresenceSafe(remoteJid, 'paused');
+      }
+    } catch (err) {
+      await this.sendPresenceSafe(remoteJid, 'paused');
+      console.error(
+        `[baileys] erro inesperado ao processar mensagem na loja ${this.storeId}:`,
+        err.message
+      );
+    }
   }
 
   async sendPresenceSafe(jid, presence) {

@@ -38,6 +38,9 @@ const STAGE2_COMPLETED_PROVIDERS = new Set([
   'openrouter',
   'gemini',
   'groq',
+  'mistral',
+  'deterministic_confirm',
+  'missing_order_field',
   'fallback',
   'quota_handoff',
 ]);
@@ -221,15 +224,11 @@ function formatReservationPromptReply(storeConfig = {}) {
   const maxParty = Number(storeConfig?.reservationsConfig?.maxPartySize || 0);
   const groupHint =
     maxParty > 0
-      ? `\n_(Reservas automáticas para até ${maxParty} pessoas; grupos maiores conecto direto com um atendente!)_`
+      ? `\n_(Automático até ${maxParty} pessoas; grupos maiores passo pro atendente!)_`
       : '';
   return [
     `🍽️ *Reserva de Mesa — ${storeName}*`,
-    'Com prazer! Para organizar sua mesa, me informe por favor:',
-    '• *Seu nome*',
-    '• *Data* (ex.: hoje, amanhã ou DD/MM)',
-    '• *Horário* (ex.: 19:30)',
-    '• *Quantidade de pessoas* (e alguma observação, se quiser)',
+    'Me passa rapidinho: *nome*, *data*, *horário* e *quantas pessoas* (e alguma observação, se tiver).',
     groupHint,
   ]
     .filter(Boolean)
@@ -286,11 +285,11 @@ function formatCatalogCategoryPageReply({
     const shownUpTo =
       (pagination.page - 1) * pagination.limit + pagination.shownCount;
     lines.push(
-      `\n_Mostrando ${shownUpTo} de ${pagination.totalMatching} opções (faltam ${pagination.remainingCount}). Digite *"ver mais"* para ver o restante ou já me diga o que deseja pedir!_ 😊`
+      `\n_Mostrando ${shownUpTo} de ${pagination.totalMatching}. Digite *"ver mais"* ou já me diga o que vai querer!_ 😊`
     );
   } else {
     lines.push(
-      '\nPara pedir, é só digitar o item e a quantidade (ou o nome de outra categoria) 😊'
+      '\nÉ só me dizer o item e a quantidade (ou outra categoria) 😊'
     );
   }
 
@@ -349,10 +348,10 @@ function formatCatalogMenuReply(catalog, promotions = [], storeName = 'nossa loj
 function formatPaymentMenuReply(storeConfig = {}) {
   const storeName = storeConfig?.storeName || 'nossa loja';
   return [
-    `💳 *Formas de Pagamento — ${storeName}*`,
-    'Aceitamos *Pix*, *Cartão (crédito e débito)* e *Dinheiro*.',
+    `💳 *Pagamento — ${storeName}*`,
+    'Aceitamos *Pix*, *Cartão (crédito/débito)* e *Dinheiro*.',
     '',
-    'Se já quiser fazer seu pedido ou tirar alguma dúvida, é só escrever abaixo! 😊',
+    'Já quer montar seu pedido? É só mandar aqui! 😊',
   ].join('\n');
 }
 
@@ -398,7 +397,7 @@ function formatHoursAndDeliveryReply(storeConfig = {}, deliveryFees = []) {
     sections.push('\nFazemos entrega e retirada no balcão!');
   }
 
-  sections.push('\nSe já quiser fazer seu pedido ou tirar alguma dúvida, é só escrever abaixo! 😊');
+  sections.push('\nQualquer dúvida ou se já quiser pedir, é só chamar aqui! 😊');
   return sections.join('\n');
 }
 

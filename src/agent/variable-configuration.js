@@ -35,6 +35,9 @@ const DEFAULT_FALLBACK_REPLY =
 const FALLBACK_SAFE_TEXT =
   'Posso te ajudar a consultar o cardápio e montar o seu pedido 😊 O que você gostaria hoje?';
 
+const PII_REFUSAL_SAFE_TEXT =
+  'Não consigo informar esses dados por aqui 😊 Mas posso te ajudar com o cardápio ou com o seu pedido!';
+
 const CPF_REGEX = /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b|\b(?<!\d)\d{11}(?!\d)\b/g;
 const CNPJ_REGEX = /\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g;
 const FORMATTED_PHONE_REGEX =
@@ -58,6 +61,7 @@ module.exports = {
   DAY_KEYS,
   DEFAULT_FALLBACK_REPLY,
   FALLBACK_SAFE_TEXT,
+  PII_REFUSAL_SAFE_TEXT,
   CPF_REGEX,
   CNPJ_REGEX,
   FORMATTED_PHONE_REGEX,
